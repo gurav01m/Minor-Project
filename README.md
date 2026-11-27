@@ -1,180 +1,148 @@
 # Autonomous Coding Agent
 
-A demo-oriented autonomous coding agent for a college minor project. It accepts a natural-language task and an explicit target repository, drives a bounded tool-calling loop over guarded filesystem tools, and returns an auditable result through FastAPI. The orchestration layer is built on the [OpenAI Agents SDK](https://github.com/openai/openai-agents-python) (`Agent` + `Runner`), with LiteLLM for multi-provider models.
+A small autonomous coding agent you chat with from the terminal. You point it at a project folder, ask a question or give it a task, and it reads, searches and (if you allow it) edits the code, runs the tests, and shows every step live.
 
-## Current capabilities
+Built as a college minor project, so the code is kept deliberately simple: plain functions, a hand-written agent loop, and about 1,000 lines of Python in total.
 
-- FastAPI gateway: `POST /v1/agent/run/stream` (server-sent live events: plan, actions, observations, and the final result)
-- One OpenAI Agents SDK `Agent` driven by `Runner.run_streamed()`: the model decides when to call a tool and when to reply, inside a hard `max_turns` budget (`AGENT_MAX_ITERATIONS`)
-- Session continuity in the REPL: one session per client run — follow-up messages reference earlier turns, stored via the SDK's `SQLiteSession` with bounded replay
-- Anthropic, DeepSeek, and OpenRouter models through `LitellmModel`, selected by `AGENT_MODEL_PROVIDER`
-- Confined filesystem `list`, `read`, `create`, `write`, and exact-match `edit` actions
-- Explicit change authorization: mutating tools are not even advertised to the model unless `apply_changes: true`
-- Optional repository-owned test command, auto-run after successful file changes and exposed as a `run_tests` tool
-- Python AST repository context: files, imports, top-level symbols, internal import edges, and parse issues
-- Bounded prompt context: repository summaries, MCP tool advertisements, and session replay are all capped
-- MCP servers (stdio or streamable-HTTP) through the SDK's MCP integration: advertised tool schemas are bounded, names are server-qualified, and one failed server never blocks the others
-- Terminal clients: single-shot CLI and an interactive Rich-based REPL with slash commands
+## Features
 
-## Architecture
+- **Agent loop written from scratch** – the model decides which tool to call next; the loop runs it, feeds the result back, and stops after `AGENT_MAX_STEPS` rounds.
+- **Live streaming** – a FastAPI server streams every action, observation and the final answer to the terminal as Server-Sent Events.
+- **Safe file tools** – list, read, search, create, write and edit files, with a colored diff after every change. Every path is checked so the agent can never leave the target folder or read secret files like `.env` or `*.key`.
+- **Changes only with permission** – write tools and `run_tests` are not even shown to the model unless you turn on `/apply`. There is no delete or shell tool.
+- **Runs your tests** – after changing code the agent can run a fixed test command (never one chosen by the model) and fix its own mistakes.
+- **Documentation search (RAG)** – files in the project's `docs/` folder are split into chunks, embedded, and stored in ChromaDB, so the agent can search docs by meaning.
+- **Repository map** – a Python AST summary of files, imports and functions is given to the model on the first message.
+- **Chat memory** – conversations are saved in SQLite, so follow-up questions remember earlier messages.
+- **MCP support** – connect extra tools from any MCP server (a demo server is included).
+- **Any model via OpenRouter** – works with any OpenRouter model that supports tool calling.
+
+## How it works
 
 ```text
-HTTP gateway (app/api/routes.py)
-  → AgentRunner (app/agent.py)
-      → OpenAI Agents SDK Agent
-          → LitellmModel (Anthropic / DeepSeek / OpenRouter)
-          → @function_tool filesystem tools (app/tools/filesystem.py)
-          → run_tests tool (app/testing/runner.py)
-          → MCPServerStdio / MCPServerStreamableHttp (bounded)
-      → BoundedSession over SQLiteSession (conversation memory)
-      → repository summary from the AST analyzer (app/intelligence/)
+client.py (terminal chat)
+   │  POST /run  (message, folder, session id, apply_changes)
+   ▼
+app/main.py (FastAPI)  ── loads/saves chat ──► app/memory.py (SQLite)
+   │
+   ▼
+app/agent.py (the agent loop) ◄──► OpenRouter model
+   │
+   ├── app/tools.py         list / read / search / create / write / edit / run_tests
+   ├── app/rag.py           docs search with ChromaDB
+   ├── app/repo_summary.py  AST map of the project
+   └── app/mcp_client.py    tools from MCP servers
 ```
 
-The target repository is always supplied per request. The agent service repository is never assumed to be the target.
+1. The client sends your message to the server.
+2. The agent sends the conversation and the list of allowed tools to the model.
+3. If the model asks for a tool, the agent runs it and sends the result back; this repeats.
+4. When the model replies with plain text, that is the final answer.
+5. Every step is streamed back to the terminal while it happens.
+
+## Project structure
+
+| File | What it does |
+| --- | --- |
+| `app/config.py` | Settings from environment variables / `.env` |
+| `app/agent.py` | The agent loop |
+| `app/tools.py` | All tools and the path-safety checks |
+| `app/rag.py` | Documentation search (chunks → embeddings → ChromaDB) |
+| `app/repo_summary.py` | AST map of the project's Python files |
+| `app/memory.py` | Save and load chats in SQLite |
+| `app/mcp_client.py` | Start MCP servers and call their tools |
+| `app/main.py` | FastAPI server with the `POST /run` endpoint |
+| `client.py` | Terminal chat client (Rich) |
+| `examples/demo_mcp_server.py` | Demo MCP server with a `current_time` tool |
+| `tests/` | One test file per module; the model is faked, so no API key is needed |
 
 ## Setup
 
 Requires Python 3.11 or newer.
 
-```powershell
+```bash
 python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -e ".[dev]"
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+pip install -e ".[dev]"
 ```
 
-Run the automated checks:
+Copy `.env.example` to `.env` and add your [OpenRouter API key](https://openrouter.ai/keys):
 
-```powershell
-python -m pytest tests -q -p no:cacheprovider
-python -m ruff check app tests
-python -m ruff format --check app tests
+```bash
+cp .env.example .env
 ```
 
-## Run the API
+## Usage
 
-From the repository root, either start it directly:
+Start the server:
 
-```powershell
+```bash
 python -m uvicorn app.main:app --reload
 ```
 
-or use the helper, which warns when the configured provider's key is missing in the current terminal:
+In a second terminal, start chatting about any project folder:
 
-```powershell
-.\start_gateway.ps1
+```bash
+python client.py --repo /path/to/your/project
 ```
 
-The interactive API schema is then available at `http://127.0.0.1:8000/docs`. The root path `/` intentionally returns 404; the agent endpoint is `POST /v1/agent/run/stream`.
+Example messages:
 
-> Restart uvicorn after changing environment variables: `--reload` only watches source files, and the worker inherits the launch shell's environment.
+- `What does this project do?`
+- `Where is the login function defined?`
+- `/apply` then `Add a test for the add() function and run the tests`
 
-## Try it: interactive REPL (Terminal client)
+### Chat commands
 
-With the gateway running, open the interactive client in a second terminal Where you want to code:
-
-```powershell
-python -m client --interactive --target-repo "C:\path\to\demo-repository"
-```
-
-The REPL keeps one session for its whole run: every message carries the same session id, the gateway replays prior turns to the model, and follow-ups like "my name is Gurav" → "what is my name" or "now add tests for it" work as expected. Slash commands: `/apply`, `/repo <path>`, `/base-url <url>`, `/clear`, `/new`, `/help`, `/quit`, `/exit`.
+| Command | Effect |
+| --- | --- |
+| `/apply` | Turn file changes on or off |
+| `/repo <path>` | Switch to another project (starts a new chat) |
+| `/new` | Start a new chat |
+| `/help` | Show the commands |
+| `/quit` | Exit |
 
 ## Configuration
 
-Copy values from `.env.example` into your environment. The application reads environment variables directly and also loads a repository-root `.env` file at startup
+All settings are optional except the API key. See `.env.example`.
 
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `OPENROUTER_API_KEY` | – | Your OpenRouter key (required) |
+| `AGENT_MODEL` | `deepseek/deepseek-v4-flash` | Any OpenRouter model with tool calling |
+| `AGENT_MAX_STEPS` | `10` | Max model calls per message |
+| `AGENT_MEMORY_DB` | `data/memory.sqlite3` | Where chats are saved |
+| `AGENT_DOCS_FOLDER` | `docs` | Folder in the target project used for docs search |
+| `AGENT_EMBEDDING_MODEL` | `openai/text-embedding-3-small` | Embedding model for docs search |
+| `AGENT_VECTOR_DB` | `data/vector_db` | Where ChromaDB stores embeddings |
+| `AGENT_TEST_COMMAND` | `python -m pytest -q` | Command `run_tests` runs in the target project |
+| `AGENT_MCP_SERVERS` | `[]` | JSON list of MCP servers to start |
 
-### Providers
+Example MCP setting, using the included demo server:
 
-- **Anthropic** (default): `AGENT_MODEL_PROVIDER=anthropic`, `ANTHROPIC_API_KEY`, model names like `claude-sonnet-4-20250514`. Mapped to `LitellmModel(model="anthropic/<name>")`.
-- **DeepSeek**: `AGENT_MODEL_PROVIDER=deepseek`, `DEEPSEEK_API_KEY`, `AGENT_MODEL=deepseek-chat` (or `deepseek-reasoner`). Mapped to `LitellmModel(model="deepseek/<name>", base_url=...)`, defaulting to `https://api.deepseek.com` and honoring `AGENT_MODEL_BASE_URL`.
-- **OpenRouter**: `AGENT_MODEL_PROVIDER=openrouter`, `OPENROUTER_API_KEY`, model names in `vendor/model` form (e.g. `anthropic/claude-sonnet-4`, `meta-llama/llama-3.3-70b-instruct`; the gateway adds the `openrouter/` LiteLLM prefix itself). Default base URL is `https://openrouter.ai/api/v1`, honored alongside `AGENT_MODEL_BASE_URL`.
-
-`AGENT_MCP_SERVERS` is an optional JSON list of MCP server entries: a stdio server (`name`, `command`, string `args`) or a streamable-HTTP server (`name`, `url`). The agent connects each configured server per request and advertises its tools alongside the filesystem tools with server-qualified names (`mcp_demo__echo`). Advertisements are bounded (tool count, description length, schema size), and one failed server never blocks the others — its error is reported in the agent's instructions and the run continues.
-
-## Invoke the agent
-
-Use an existing directory as `target_repo`.
-
-```powershell
-$body = @{
-  task = "Read the README and summarize the smallest documentation improvement"
-  target_repo = "C:\path\to\demo-repository"
-  apply_changes = $false
-} | ConvertTo-Json
-
-Invoke-WebRequest -Method Post `
-  -Uri "http://127.0.0.1:8000/v1/agent/run/stream" `
-  -ContentType "application/json" `
-  -Body $body
+```bash
+AGENT_MCP_SERVERS=[{"name": "demo", "command": "python", "args": ["examples/demo_mcp_server.py"]}]
 ```
 
-The response is a server-sent event stream: a `plan` event restates the goal, `action` and `observation` events arrive as each tool call happens, and a terminal `done` event carries the full result — `session_id`, the task plan, filesystem and test observations, status, and final summary. A terminal `error` event carries the HTTP-equivalent status code (`400` for configuration problems, `502` for provider or SDK failures).
+## Running the tests
 
-Set `apply_changes` to `$true` only when you authorize the agent to create, write, or edit files.
-
-## Terminal client
-
-Two modes, both standard-library-and-Rich only, run against a gateway.
-
-Single-shot:
-
-```powershell
-python -m client --task "Read the README and summarize the smallest documentation improvement" `
-  --target-repo "C:\path\to\demo-repository"
+```bash
+python -m pytest tests -q
+python -m ruff check app tests client.py examples
 ```
 
-The interactive mode is shown in the quick start above. It keeps the gateway,
-target repository, and change authorization in a header, streams each action
-and observation live as the agent works, and renders the final result in a
-colored panel with plan steps, status, session id, and summary.
+The tests use a fake model, so they run offline and need no API key.
 
-Add `--apply-changes` to authorize file mutations (or `/apply` in the REPL),
-`--base-url` to point at a different gateway, and `--timeout` to bound the
-request. The single-shot client exits `0` on completed, `1` on agent failed,
-`2` on client or gateway error.
+## Safety
 
-### Live progress streaming
+- Every path from the model goes through `safe_path()`: no `..` tricks or symlinks outside the project, and no secret files (`.env`, `*.pem`, `*.key`, SSH keys).
+- `create`, `write`, `edit` and `run_tests` exist only when changes are allowed.
+- No delete tool and no shell tool.
+- `run_tests` runs only the configured command, without a shell, with a timeout.
+- File reads, search results, diffs, test output, the repo map, MCP tool lists and chat memory are all size-limited.
 
-The client consumes `POST /v1/agent/run/stream` (server-sent events): the
-plan, each tool action, and each observation arrive as they happen and are
-printed immediately, with a final `done` event carrying the full response.
+## Limitations
 
-### Conversation, not just tasks
-
-There is no separate triage stage: the single agent decides on its own when a
-message is a question to answer in text and when it needs filesystem tools.
-Greetings and repository questions are answered without any tool call, so
-conversational messages never reach the filesystem. Closing the REPL client
-(or `/new`) starts a fresh session; single-shot CLI invocations are one
-message per session by design.
-
-## Optional target-repository test command
-
-To run tests after every successful create, write, or edit operation, create `.coding-agent.toml` at the target repository root:
-
-```toml
-[test]
-command = ["python", "-m", "pytest", "-q"]
-timeout_seconds = 60
-```
-
-The command is an argument list executed with `shell=False`; model output is never converted into a shell command. After each successful create, write, or edit the test result is returned to the agent as an observation, which may attempt another repair while remaining within `AGENT_MAX_ITERATIONS`. An explicit `run_tests` tool is also advertised for authorized runs.
-
-## Safety boundaries
-
-- All file paths are resolved inside `target_repo`; traversal (including via `..` or symlinks) is rejected on every call.
-- `list` and `read` are allowed by default.
-- `create`, `write`, and `edit` require explicit `apply_changes: true` authorization; without it those tools are never advertised to the model at all.
-- Deletion and arbitrary command execution are not available as agent tools.
-- Test commands must be opt-in through the target repository's `.coding-agent.toml` and have a timeout.
-- The action budget (`AGENT_MAX_ITERATIONS`), MCP tool advertisements, session replay, and repository summaries are all bounded.
-
-## Current limitations
-
-This project is intentionally scoped for a demonstrable academic prototype.
-
-- MCP servers are connected per request and their tool calls are executed, but sessions are not reused across requests. Chat UI and IDE extension are not implemented.
-- Conversation memory is stored in SQLite (`AGENT_SESSION_DB`) so REPL sessions survive a gateway restart; sessions from different client runs remain isolated.
-- Repository intelligence currently supports Python AST analysis only.
-- ChromaDB semantic memory is deferred until it has a measurable benefit for the demo.
-- There is no interactive per-action confirmation UI.
+- The repository map understands Python files only.
+- MCP servers are started again for every message.
+- No per-action confirmation: `/apply` turns all changes on for the chat.
